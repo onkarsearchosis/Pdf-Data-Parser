@@ -1,1 +1,144 @@
+import frappe
+import pdfplumber
+import re
+from datetime import datetime
 
+
+def process_file(doc, method):
+
+    if not doc.file_name or not doc.file_name.lower().endswith(".pdf"):
+        return
+
+    file_path = doc.get_full_path()
+
+    text = extract_pdf_text(file_path)
+
+    header = parse_header(text)
+
+    rows = extract_schedule_table(text)
+
+    if not rows:
+        frappe.throw("No rows found in PDF")
+
+    create_material_plan(doc, header, rows)
+
+
+# ================================
+# TEXT EXTRACTION
+# ================================
+def extract_pdf_text(file_path):
+    full_text = ""
+
+    with pdfplumber.open(file_path) as pdf:
+        for page in pdf.pages:
+            full_text += (page.extract_text() or "") + "\n"
+
+    return full_text
+
+
+# ================================
+# HEADER PARSING (FULL)
+# ================================
+def parse_header(text):
+
+    return {
+        "sa_no": find(r"SA No\.:\s*(\d+)", text),
+        "pos": find(r"Pos\.:\s*(\d+)", text),
+        "customer_no": find(r"Customer No\.:\s*(\d+)", text),
+        "supplier_nos": find(r"Supplier No\.:\s*(\d+)", text),
+        "description": find(r"Description:\s*(.+)", text),
+        "incoterms": find(r"Incoterms:\s*(.+)", text),
+        "quantity": find(r"Quantity:\s*(\d+)", text),
+        "gr_date": find(r"GR-Date:\s*(\d{2}\.\d{2}\.\d{4})", text),
+        "delivery_note_no1": find(r"Delivery Note No\.:\s*(.+)", text),
+    }
+
+
+def find(pattern, text):
+    match = re.search(pattern, text)
+    return match.group(1).strip() if match else None
+
+
+# ================================
+# TABLE PARSING (LEFT + RIGHT FIXED)
+# ================================
+def extract_schedule_table(text):
+
+    rows = []
+
+    matches = re.findall(
+        r"D(\d{2}\.\d{2}\.\d{4})\s+(\d+)\s+([\d\.]+)\s+(Fixed|Forecast)\s+"
+        r"D(\d{2}\.\d{2}\.\d{4})\s+(\d+)\s+([\d\.]+)\s+(Fixed|Forecast)",
+        text
+    )
+
+    for m in matches:
+
+        # LEFT
+        rows.append({
+            "date": m[0],
+            "qty": m[1],
+            "progress": m[2],
+            "commit": m[3]
+        })
+
+        # RIGHT
+        rows.append({
+            "date": m[4],
+            "qty": m[5],
+            "progress": m[6],
+            "commit": m[7]
+        })
+
+    return rows
+
+
+# ================================
+# DATE FORMAT
+# ================================
+def to_date(date_str):
+    return datetime.strptime(date_str, "%d.%m.%Y").date()
+
+
+# ================================
+# CREATE DOCUMENT
+# ================================
+def create_material_plan(file_doc, header, rows):
+
+    # Prevent duplicate
+    if header.get("sa_no") and frappe.db.exists("Material Plan", {"sa_no": header.get("sa_no")}):
+        return
+
+    doc = frappe.new_doc("Material Plan")
+
+    # =========================
+    # PARENT FIELD MAPPING
+    # =========================
+    doc.sa_no = header.get("sa_no")
+    doc.pos = header.get("pos")
+    doc.customer_no = header.get("customer_no")
+    doc.supplier_nos = header.get("supplier_nos")
+    doc.description = header.get("description")
+    doc.incoterms = header.get("incoterms")
+
+    if header.get("quantity"):
+        doc.quantity = int(header.get("quantity"))
+
+    if header.get("gr_date"):
+        doc.gr_date = to_date(header.get("gr_date"))
+
+    doc.delivery_note_no1 = header.get("delivery_note_no1")
+
+    # =========================
+    # CHILD TABLE (CORRECT)
+    # =========================
+    for r in rows:
+        doc.append("material_plan_item", {
+            "arrival": r["date"],  # Data field
+            "quantity": int(r["qty"]),
+            "progress_no": int(float(r["progress"])),  # FIXED
+            "commit": r["commit"]
+        })
+
+    doc.insert(ignore_permissions=True)
+    frappe.db.commit()
